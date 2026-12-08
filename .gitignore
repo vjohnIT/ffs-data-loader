@@ -1,0 +1,16 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+terraform.tfvars
+backend.hcl
+crash.log
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+local.settings.json
+# Data files never go to Git
+data/
+*.csv

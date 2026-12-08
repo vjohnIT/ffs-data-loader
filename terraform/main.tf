@@ -1,0 +1,89 @@
+# Data loader:  CSV -> Storage -> Event Grid -> queue -> trigger Function -> Container Apps Job -> Cosmos DB
+#
+#   main.tf      resource group, identity, storage account (incoming/processed/failed), queue, upload access
+#   eventgrid.tf new .csv in incoming/ -> message on the load-requests queue
+#   function.tf  trigger Function (Python, Flex Consumption): reads the queue, starts a job run
+#   job.tf       registry, Container Apps environment and Job (Python): loads staging, then prod
+#   cosmos.tf    the loader's access to each target Cosmos DB account
+#   monitoring.tf Log Analytics + Application Insights
+
+resource "random_string" "suffix" {
+  length  = 5
+  upper   = false
+  special = false
+}
+
+locals {
+  suffix            = random_string.suffix.result
+  function_location = coalesce(var.function_location, var.location)
+}
+
+resource "azurerm_resource_group" "loader" {
+  name     = "rg-${var.prefix}-loader"
+  location = var.location
+  tags     = var.tags
+}
+
+# One identity for the Function and the Job: storage, queue, starting the job, pulling images, writing Cosmos.
+resource "azurerm_user_assigned_identity" "loader" {
+  name                = "id-${var.prefix}-loader-${local.suffix}"
+  resource_group_name = azurerm_resource_group.loader.name
+  location            = var.location
+  tags                = var.tags
+}
+
+# ---------------------------------------------------------------- storage: where files are dropped
+resource "azurerm_storage_account" "data" {
+  name                            = "st${var.prefix}data${local.suffix}"
+  resource_group_name             = azurerm_resource_group.loader.name
+  location                        = var.location
+  account_tier                    = "Standard"
+  account_replication_type        = "LRS"
+  account_kind                    = "StorageV2"
+  min_tls_version                 = "TLS1_2"
+  https_traffic_only_enabled      = true
+  allow_nested_items_to_be_public = false
+  shared_access_key_enabled       = false # Microsoft Entra ID only
+  default_to_oauth_authentication = true
+  tags                            = var.tags
+
+  blob_properties {
+    versioning_enabled = true # every uploaded file is kept, even if the same name is uploaded again
+    delete_retention_policy {
+      days = 30
+    }
+  }
+}
+
+resource "azurerm_storage_container" "folders" {
+  for_each              = toset(["incoming", "processed", "failed", "app-package"]) # app-package: Function code
+  name                  = each.key
+  storage_account_id    = azurerm_storage_account.data.id
+  container_access_type = "private"
+}
+
+resource "azurerm_storage_queue" "load_requests" {
+  name               = "load-requests"
+  storage_account_id = azurerm_storage_account.data.id
+}
+
+resource "azurerm_role_assignment" "loader_storage" {
+  # Blob Data Owner: read incoming/, write processed/ and failed/, Function code package.
+  # Queue Data Contributor: the trigger reads the queue. Table Data Contributor: Functions host bookkeeping.
+  for_each = toset([
+    "Storage Blob Data Owner",
+    "Storage Queue Data Contributor",
+    "Storage Table Data Contributor",
+  ])
+  scope                = azurerm_storage_account.data.id
+  role_definition_name = each.key
+  principal_id         = azurerm_user_assigned_identity.loader.principal_id
+  principal_type       = "ServicePrincipal"
+}
+
+resource "azurerm_role_assignment" "uploaders" {
+  for_each             = toset(var.data_uploader_object_ids)
+  scope                = azurerm_storage_account.data.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = each.key
+}

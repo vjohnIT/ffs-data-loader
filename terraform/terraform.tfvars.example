@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars (git-ignored) for local runs. CI builds the same values from GitHub variables.
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "eastus2"
+# function_location = "eastus2"   # if Flex Consumption isn't offered in your region
+
+# Loaded in this order: prod only after staging succeeds. Names come from the app repo's setup output.
+targets = [
+  { name = "staging", cosmos_account_name = "cosmos-ffs-stg-xxxxx", resource_group_name = "rg-ffs-staging" },
+  { name = "prod", cosmos_account_name = "cosmos-ffs-prd-xxxxx", resource_group_name = "rg-ffs-prod" },
+]
+
+# Your Entra object id, so you can upload files: az ad signed-in-user show --query id -o tsv
+data_uploader_object_ids = ["00000000-0000-0000-0000-000000000000"]

@@ -1,0 +1,5 @@
+# Trigger Function (Python 3.11, Flex Consumption): starts the loader Container Apps Job.
+azure-functions==2.4.0
+azure-identity==1.27.0
+azure-mgmt-appcontainers==5.1.0
+aiohttp==3.14.5

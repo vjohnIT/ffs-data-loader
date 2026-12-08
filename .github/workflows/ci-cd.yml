@@ -1,0 +1,173 @@
+# Pull request:  tests + terraform fmt/validate + terraform plan (shown in the run summary). Merge needs both green.
+# Merge to main: tests + plan -> waits for your approval (environment: production) ->
+#                terraform apply -> build loader image -> update the Container Apps Job -> deploy the trigger Function.
+# Azure sign-in uses OpenID Connect; no secrets are stored in GitHub. Variables come from scripts/setup-github.sh.
+name: data-loader
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_VERSION: 1.9.8
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+  TF_IN_AUTOMATION: "true"
+  TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_location: ${{ vars.TF_LOCATION }}
+  TF_VAR_function_location: ${{ vars.TF_FUNCTION_LOCATION }}
+  TF_VAR_targets: ${{ vars.TF_TARGETS }}
+  TF_VAR_data_uploader_object_ids: ${{ vars.TF_UPLOADERS }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+
+      - name: Python tests
+        run: |
+          pip install -r requirements-dev.txt
+          python -m pytest -q
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform format and validate
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+  plan:
+    name: Terraform plan
+    needs: test
+    # Pull requests from forks get no Azure access
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=ffs-data-loader.tfstate" \
+            -backend-config="use_azuread_auth=true"
+
+      - name: Terraform plan
+        working-directory: terraform
+        run: |
+          terraform plan -input=false -lock-timeout=5m -out=tfplan
+          {
+            echo "### Terraform plan"
+            echo '```'
+            terraform show -no-color tfplan | tail -n 80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the plan for the approved apply
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: terraform/tfplan
+          retention-days: 5
+
+  deploy:
+    name: Deploy
+    needs: plan
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: data-loader-production
+      cancel-in-progress: false
+    environment:
+      name: production # GitHub pauses here until you approve
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: terraform
+
+      - name: Terraform apply (the plan you approved)
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=ffs-data-loader.tfstate" \
+            -backend-config="use_azuread_auth=true"
+          terraform apply -input=false -lock-timeout=5m tfplan
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build the loader image and release it to the Container Apps Job
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          az acr build -r "${{ vars.ACR_NAME }}" -t "ffs-loader:${{ github.sha }}" . --only-show-errors
+          az containerapp job update -n "${{ vars.LOADER_JOB }}" -g "${{ vars.LOADER_RESOURCE_GROUP }}" \
+            --image "${{ vars.ACR_NAME }}.azurecr.io/ffs-loader:${{ github.sha }}" -o none
+
+      - name: Deploy the trigger Function
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ vars.TRIGGER_FUNCTION }}
+          package: function
+          sku: flexconsumption
+          remote-build: true
+
+      - name: Summary
+        run: |
+          {
+            echo "### Data loader released"
+            echo "- Job image: ffs-loader:${{ github.sha }}"
+            echo "- Upload a file: \`az storage blob upload --auth-mode login --account-name <storage> -c incoming -f <file>.csv\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,10 @@
+function/
+tests/
+terraform/
+scripts/
+.github/
+data/
+.venv/
+**/__pycache__
+requirements-dev.txt
+README.md
