@@ -22,7 +22,7 @@ resource "azurerm_function_app_flex_consumption" "trigger" {
   storage_user_assigned_identity_id = azurerm_user_assigned_identity.loader.id
 
   runtime_name           = "python"
-  runtime_version        = "3.11"
+  runtime_version        = "3.13"
   maximum_instance_count = 40
   instance_memory_in_mb  = 2048
   https_only             = true
