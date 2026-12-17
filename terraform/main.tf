@@ -24,9 +24,18 @@ resource "azurerm_resource_group" "loader" {
   tags     = var.tags
 }
 
-# One identity for the Function and the Job: storage, queue, starting the job, pulling images, writing Cosmos.
+# Two identities, each with only what it needs:
+#   loader  (the Job):      read/move uploaded files, pull its image, write Cosmos
+#   trigger (the Function): its own host storage (code package, queue, bookkeeping) and starting runs of the Job
 resource "azurerm_user_assigned_identity" "loader" {
   name                = "id-${var.prefix}-loader-${local.suffix}"
+  resource_group_name = azurerm_resource_group.loader.name
+  location            = var.location
+  tags                = var.tags
+}
+
+resource "azurerm_user_assigned_identity" "trigger" {
+  name                = "id-${var.prefix}-trigger-${local.suffix}"
   resource_group_name = azurerm_resource_group.loader.name
   location            = var.location
   tags                = var.tags
@@ -73,18 +82,26 @@ resource "azurerm_storage_queue" "load_requests" {
   storage_account_id = azurerm_storage_account.data.id
 }
 
-resource "azurerm_role_assignment" "loader_storage" {
-  # Blob Data Contributor: read incoming/, write processed/ and failed/, Function code package (Owner's extra
-  # right, changing ACLs, isn't needed).
-  # Queue Data Contributor: the trigger reads the queue. Table Data Contributor: Functions host bookkeeping.
+# The Job: read and delete files in incoming/, write them and their reports to processed/ and failed/.
+resource "azurerm_role_assignment" "loader_files" {
+  for_each             = toset(["incoming", "processed", "failed"])
+  scope                = azurerm_storage_container.folders[each.key].id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = azurerm_user_assigned_identity.loader.principal_id
+  principal_type       = "ServicePrincipal"
+}
+
+# The Function: Blob Data Owner is what Microsoft documents for identity-based host storage and the Flex
+# deployment package. Queue Data Contributor: read load-requests. Table Data Contributor: host bookkeeping.
+resource "azurerm_role_assignment" "trigger_storage" {
   for_each = toset([
-    "Storage Blob Data Contributor",
+    "Storage Blob Data Owner",
     "Storage Queue Data Contributor",
     "Storage Table Data Contributor",
   ])
   scope                = azurerm_storage_account.data.id
   role_definition_name = each.key
-  principal_id         = azurerm_user_assigned_identity.loader.principal_id
+  principal_id         = azurerm_user_assigned_identity.trigger.principal_id
   principal_type       = "ServicePrincipal"
 }
 

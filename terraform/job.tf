@@ -29,7 +29,7 @@ locals {
   target_env = merge([
     for t in var.targets : {
       "${upper(t.name)}_COSMOS_ACCOUNT"  = t.cosmos_account_name
-      "${upper(t.name)}_COSMOS_ENDPOINT" = data.azurerm_cosmosdb_account.target[t.name].endpoint
+      "${upper(t.name)}_COSMOS_ENDPOINT" = local.cosmos_targets[t.name].endpoint
       "${upper(t.name)}_RESOURCE_GROUP"  = t.resource_group_name
     }
   ]...)
@@ -92,8 +92,8 @@ resource "azurerm_container_app_job" "loader" {
   depends_on = [azurerm_role_assignment.loader_pull]
 }
 
-# The trigger Function (same identity) may read and start runs of this job, and nothing else: "Contributor" here
-# would also let it change the job's image or settings.
+# The trigger Function may read and start runs of this job, and nothing else: "Contributor" here would also let it
+# change the job's image or settings.
 resource "azurerm_role_definition" "job_starter" {
   name        = "ffs-${var.prefix}-loader-job-starter-${local.suffix}"
   scope       = azurerm_resource_group.loader.id
@@ -112,9 +112,9 @@ resource "azurerm_role_definition" "job_starter" {
   assignable_scopes = [azurerm_resource_group.loader.id]
 }
 
-resource "azurerm_role_assignment" "loader_starts_job" {
+resource "azurerm_role_assignment" "trigger_starts_job" {
   scope              = azurerm_container_app_job.loader.id
   role_definition_id = azurerm_role_definition.job_starter.role_definition_resource_id
-  principal_id       = azurerm_user_assigned_identity.loader.principal_id
+  principal_id       = azurerm_user_assigned_identity.trigger.principal_id
   principal_type     = "ServicePrincipal"
 }
