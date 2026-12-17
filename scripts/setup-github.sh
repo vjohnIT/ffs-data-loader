@@ -62,8 +62,14 @@ app() {   # app <display name>  ->  prints its client id, creating the app and i
   echo "$id"
 }
 federate() {   # federate <client id> <credential name> <subject>: create it, or fix its subject if it changed
-  local params current cid
+  local params current cid existing
   params="{\"name\":\"$2\",\"issuer\":\"https://token.actions.githubusercontent.com\",\"subject\":\"$3\",\"audiences\":[\"api://AzureADTokenExchange\"]}"
+  # Azure allows one sign-in per subject: if one (perhaps added by hand) already has it, that one is enough
+  existing="$(az ad app federated-credential list --id "$1" --query "[?subject=='$3'].name | [0]" -o tsv)"
+  if [ -n "$existing" ]; then
+    [ "$existing" = "$2" ] || echo "Sign-in '$2': subject already set up as '$existing'; keeping that one."
+    return 0
+  fi
   cid="$(az ad app federated-credential list --id "$1" --query "[?name=='$2'].id | [0]" -o tsv)"
   if [ -z "$cid" ]; then
     az ad app federated-credential create --id "$1" -o none --parameters "$params"
