@@ -9,6 +9,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${GITHUB_REPO:?Set GITHUB_REPO=<owner>/<repo>}"
 PREFIX="${PREFIX:-ffs}"
+# Both end up inside JSON and Entra names below: accept only the characters they can legitimately have
+[[ "$GITHUB_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "GITHUB_REPO must look like owner/repo." >&2; exit 1; }
+[[ "$PREFIX" =~ ^[a-z][a-z0-9]{1,7}$ ]] || { echo "PREFIX must be 2-8 lowercase letters or digits." >&2; exit 1; }
 command -v terraform >/dev/null || { echo "terraform is not installed." >&2; exit 1; }
 [ -f terraform/backend.hcl ] || { echo "Run scripts/bootstrap-state.sh and terraform apply first." >&2; exit 1; }
 
