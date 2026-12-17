@@ -15,7 +15,7 @@ resource "azurerm_eventgrid_system_topic" "data" {
 }
 
 resource "azurerm_role_assignment" "eventgrid_to_queue" {
-  scope                = azurerm_storage_account.data.id
+  scope                = azurerm_storage_queue.load_requests.id # this queue only, not every queue in the account
   role_definition_name = "Storage Queue Data Message Sender"
   principal_id         = azurerm_eventgrid_system_topic.data.identity[0].principal_id
   principal_type       = "ServicePrincipal"

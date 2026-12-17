@@ -92,10 +92,29 @@ resource "azurerm_container_app_job" "loader" {
   depends_on = [azurerm_role_assignment.loader_pull]
 }
 
-# The trigger Function (same identity) may start runs of this job
+# The trigger Function (same identity) may read and start runs of this job, and nothing else: "Contributor" here
+# would also let it change the job's image or settings.
+resource "azurerm_role_definition" "job_starter" {
+  name        = "ffs-${var.prefix}-loader-job-starter-${local.suffix}"
+  scope       = azurerm_resource_group.loader.id
+  description = "Read the FFS loader Container Apps Job and start executions of it."
+
+  permissions {
+    actions = [
+      "Microsoft.App/jobs/read",
+      "Microsoft.App/jobs/start/action",
+      "Microsoft.App/jobs/executions/read",
+      "Microsoft.App/locations/containerappsjobOperationResults/read",
+      "Microsoft.App/locations/containerappsjobOperationStatuses/read",
+    ]
+  }
+
+  assignable_scopes = [azurerm_resource_group.loader.id]
+}
+
 resource "azurerm_role_assignment" "loader_starts_job" {
-  scope                = azurerm_container_app_job.loader.id
-  role_definition_name = "Contributor"
-  principal_id         = azurerm_user_assigned_identity.loader.principal_id
-  principal_type       = "ServicePrincipal"
+  scope              = azurerm_container_app_job.loader.id
+  role_definition_id = azurerm_role_definition.job_starter.role_definition_resource_id
+  principal_id       = azurerm_user_assigned_identity.loader.principal_id
+  principal_type     = "ServicePrincipal"
 }

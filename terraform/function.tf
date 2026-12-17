@@ -28,6 +28,9 @@ resource "azurerm_function_app_flex_consumption" "trigger" {
   https_only             = true
   tags                   = var.tags
 
+  # Code is deployed by the pipeline with its Entra ID sign-in; no publishing user name and password
+  webdeploy_publish_basic_authentication_enabled = false
+
   identity {
     type         = "UserAssigned"
     identity_ids = [azurerm_user_assigned_identity.loader.id]
