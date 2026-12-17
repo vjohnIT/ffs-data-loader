@@ -49,6 +49,7 @@ resource "azurerm_function_app_flex_consumption" "trigger" {
     AZURE_SUBSCRIPTION_ID            = var.subscription_id
     LOADER_JOB_NAME                  = azurerm_container_app_job.loader.name
     LOADER_JOB_RESOURCE_GROUP        = azurerm_resource_group.loader.name
+    SOURCE_STORAGE_ACCOUNT_ID        = azurerm_storage_account.data.id # only events from this account start a load
   }
 
   depends_on = [

@@ -9,6 +9,10 @@ Settings (set by terraform/function.tf):
   AZURE_CLIENT_ID          the loader's managed identity
   AZURE_SUBSCRIPTION_ID
   LOADER_JOB_NAME, LOADER_JOB_RESOURCE_GROUP
+  SOURCE_STORAGE_ACCOUNT_ID  the storage account whose events are trusted (Event Grid `topic`)
+
+Anything else that can write to the queue could put a message on it, so a message is used only if it is one
+Event Grid BlobCreated event from SOURCE_STORAGE_ACCOUNT_ID for a plain .csv name at the root of incoming/.
 """
 from __future__ import annotations
 
@@ -24,16 +28,39 @@ from azure.mgmt.appcontainers.aio import ContainerAppsAPIClient
 app = func.FunctionApp()
 log = logging.getLogger("ffs_trigger")
 _SUBJECT = re.compile(r"^/blobServices/default/containers/([^/]+)/blobs/(.+)$")
+# Same rule as ffs_loader.versioning.check_blob_name (the job checks again): one segment, plain characters, .csv
+_SAFE_BLOB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._() -]{0,199}\.csv$", re.IGNORECASE)
+MAX_MESSAGE_BYTES = 64 * 1024
 
 
-def blob_from_event(event: dict) -> str | None:
-    """The file name to load, or None if this event isn't a new .csv in incoming/."""
+def parse_message(body: bytes) -> dict | None:
+    """The single Event Grid event in a queue message, or None if the message isn't one."""
+    if len(body) > MAX_MESSAGE_BYTES:
+        return None
+    try:
+        event = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if isinstance(event, list):
+        event = event[0] if len(event) == 1 else None
+    return event if isinstance(event, dict) else None
+
+
+def blob_from_event(event: dict, source_account_id: str | None) -> str | None:
+    """The file name to load, or None if this event isn't a new, safely named .csv in our incoming/."""
     if event.get("eventType") != "Microsoft.Storage.BlobCreated":
         return None
-    m = _SUBJECT.match(event.get("subject", ""))
-    if not m or m.group(1) != "incoming" or not m.group(2).lower().endswith(".csv"):
+    topic = event.get("topic")
+    if not source_account_id or not isinstance(topic, str) or topic.lower() != source_account_id.lower():
         return None
-    return m.group(2)
+    subject = event.get("subject")
+    m = _SUBJECT.match(subject) if isinstance(subject, str) else None
+    if not m or m.group(1) != "incoming":
+        return None
+    name = m.group(2)
+    if not _SAFE_BLOB_NAME.match(name) or ".." in name:
+        return None
+    return name
 
 
 def execution_template(job, blob_name: str) -> dict:
@@ -51,12 +78,16 @@ def execution_template(job, blob_name: str) -> dict:
 
 @app.queue_trigger(arg_name="msg", queue_name="load-requests", connection="LoadStorage")
 async def start_loader_job(msg: func.QueueMessage) -> None:
-    event = json.loads(msg.get_body().decode("utf-8"))
-    if isinstance(event, list):
-        event = event[0]
-    blob_name = blob_from_event(event)
+    event = parse_message(msg.get_body())
+    if event is None:
+        log.warning("Ignoring queue message %s: not a single Event Grid event", msg.id)
+        return
+    blob_name = blob_from_event(event, os.environ.get("SOURCE_STORAGE_ACCOUNT_ID"))
     if not blob_name:
-        log.info("Ignoring event %s %s", event.get("eventType"), event.get("subject"))
+        # %r keeps newlines or other control characters in a crafted subject from forging log lines
+        log.warning("Ignoring event %r: type %r, subject %r, topic %r",
+                    str(event.get("id"))[:100], str(event.get("eventType"))[:100],
+                    str(event.get("subject"))[:300], str(event.get("topic"))[:300])
         return
 
     rg, job_name = os.environ["LOADER_JOB_RESOURCE_GROUP"], os.environ["LOADER_JOB_NAME"]

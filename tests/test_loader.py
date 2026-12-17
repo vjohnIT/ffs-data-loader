@@ -235,17 +235,20 @@ def test_job_settings_from_environment(monkeypatch):
     assert (s.account_name, s.resource_group, s.subscription_id) == ("s", "rg-s", "sub")
 
 
+ACCOUNT = "/subscriptions/s/resourceGroups/rg-ffs-loader/providers/Microsoft.Storage/storageAccounts/stffsdataabcde"
+
+
 def test_trigger_function_filters_events_and_keeps_job_settings():
     import sys, types
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "function"))
     from function_app import blob_from_event, execution_template
 
-    ok = {"eventType": "Microsoft.Storage.BlobCreated",
+    ok = {"eventType": "Microsoft.Storage.BlobCreated", "topic": ACCOUNT,
           "subject": "/blobServices/default/containers/incoming/blobs/f_12_01_26.csv"}
-    assert blob_from_event(ok) == "f_12_01_26.csv"
-    assert blob_from_event({**ok, "subject": ok["subject"].replace("incoming", "processed")}) is None
-    assert blob_from_event({**ok, "subject": ok["subject"].replace(".csv", ".json")}) is None
-    assert blob_from_event({**ok, "eventType": "Microsoft.Storage.BlobDeleted"}) is None
+    assert blob_from_event(ok, ACCOUNT) == "f_12_01_26.csv"
+    assert blob_from_event({**ok, "subject": ok["subject"].replace("incoming", "processed")}, ACCOUNT) is None
+    assert blob_from_event({**ok, "subject": ok["subject"].replace(".csv", ".json")}, ACCOUNT) is None
+    assert blob_from_event({**ok, "eventType": "Microsoft.Storage.BlobDeleted"}, ACCOUNT) is None
 
     E = lambda name, value=None, secret_ref=None: types.SimpleNamespace(name=name, value=value, secret_ref=secret_ref)
     c = types.SimpleNamespace(name="loader", image="acr.azurecr.io/ffs-loader:abc",
@@ -348,3 +351,44 @@ def test_cli_emulator_mode_only_for_localhost(monkeypatch):
     with pytest.raises(SystemExit) as e:
         cli.main()
     assert e.value.code == 2
+
+
+def _trigger():
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "function"))
+    import function_app
+    return function_app
+
+
+def test_trigger_only_trusts_events_from_our_storage_account():
+    f = _trigger()
+    ok = {"eventType": "Microsoft.Storage.BlobCreated", "topic": ACCOUNT,
+          "subject": "/blobServices/default/containers/incoming/blobs/f_12_01_26.csv"}
+    assert f.blob_from_event({**ok, "topic": ACCOUNT.upper()}, ACCOUNT) == "f_12_01_26.csv"
+    assert f.blob_from_event({**ok, "topic": ACCOUNT.replace("abcde", "evil1")}, ACCOUNT) is None
+    assert f.blob_from_event({k: v for k, v in ok.items() if k != "topic"}, ACCOUNT) is None
+    assert f.blob_from_event(ok, None) is None   # not configured: fail closed
+
+
+@pytest.mark.parametrize("blob", [
+    "../f_12_01_26.csv", "a/f_12_01_26.csv", "a/../../f_12_01_26.csv", "f_12_01_26.csv\nforged", "x" * 300 + ".csv",
+    "-f_12_01_26.csv",
+])
+def test_trigger_refuses_unsafe_blob_names(blob):
+    f = _trigger()
+    ev = {"eventType": "Microsoft.Storage.BlobCreated", "topic": ACCOUNT,
+          "subject": f"/blobServices/default/containers/incoming/blobs/{blob}"}
+    assert f.blob_from_event(ev, ACCOUNT) is None
+
+
+def test_trigger_parses_only_single_event_messages():
+    import json
+    f = _trigger()
+    ev = {"eventType": "Microsoft.Storage.BlobCreated"}
+    assert f.parse_message(json.dumps(ev).encode()) == ev
+    assert f.parse_message(json.dumps([ev]).encode()) == ev
+    assert f.parse_message(json.dumps([ev, ev]).encode()) is None
+    assert f.parse_message(b"not json") is None
+    assert f.parse_message(b"\xff\xfe") is None
+    assert f.parse_message(b'"a string"') is None
+    assert f.parse_message(b" " * (f.MAX_MESSAGE_BYTES + 1)) is None
