@@ -29,15 +29,26 @@ scripts/             bootstrap-state.sh, setup-github.sh
 
 | File | Resources |
 |---|---|
-| `main.tf` | Resource group `rg-ffs-loader`, managed identity, storage account (`incoming`, `processed`, `failed`, `app-package`; versioning on; shared keys off), queue `load-requests`, upload access |
+| `main.tf` | Resource group `rg-ffs-loader`, two managed identities (loader Job, trigger Function), storage account (`incoming`, `processed`, `failed`, `app-package`; versioning on; shared keys off), queue `load-requests`, upload access (write `incoming/`, read `processed/` and `failed/`) |
 | `eventgrid.tf` | Storage system topic; subscription: `BlobCreated`, `incoming/…*.csv` → queue (managed identity delivery) |
 | `function.tf` | Flex Consumption plan + Python 3.11 trigger Function |
-| `job.tf` | Container Registry, Container Apps environment, Container Apps Job `caj-ffs-loader` (manual trigger, 1 CPU / 2 GiB, 2 h timeout, 1 retry) |
+| `job.tf` | Container Registry, Container Apps environment, Container Apps Job `caj-ffs-loader` (manual trigger, 1 CPU / 2 GiB, 2 h timeout, 1 retry), a custom role that lets the Function start runs of the Job but not change it |
 | `cosmos.tf` | For each target Cosmos account: data-plane *Built-in Data Contributor* on the `ffs` database + *Cosmos DB Operator* (create/delete versioned containers; no key access) |
 | `monitoring.tf` | Log Analytics + Application Insights |
 
-No keys anywhere: the Function and Job use one managed identity; GitHub signs in with OpenID Connect;
-Terraform state is in Azure Storage with Entra ID auth.
+No keys anywhere: the Function and the Job each use their own managed identity; GitHub signs in with OpenID
+Connect; Terraform state is in Azure Storage with Entra ID auth. The Cosmos accounts are referenced by name, so their
+keys are never read into the Terraform state.
+
+## Who can change Azure
+
+| GitHub runs as | When | Can |
+|---|---|---|
+| `github-ffs-data-loader-plan` | pull requests, the plan on `main` | read only (plan without a state lock) |
+| `github-ffs-data-loader` | only the `production` job, after your approval | Owner of `rg-ffs-loader`; on each Cosmos account: manage data-plane role assignments, and assign only *Cosmos DB Operator* |
+
+The plan is never printed with its values, and the saved plan is encrypted with the `TFPLAN_PASSPHRASE` secret
+(created by `scripts/setup-github.sh`) between the plan and the approved apply.
 
 ## Contract with the app repo
 
@@ -105,6 +116,13 @@ GITHUB_REPO=<you>/ffs-data-loader bash scripts/setup-github.sh
      -c incoming -f data/medi-cal-ffs-provider-listing_11_02_26.csv
    ```
    New role assignments can take a few minutes to apply; if the first run fails with an authorization error, upload again.
+
+### Upgrading a setup made before the two GitHub identities
+
+Run `GITHUB_REPO=<you>/ffs-data-loader bash scripts/setup-github.sh` again **before** merging the change that
+introduced them (signed in as subscription Owner). It creates the read-only plan identity, the `AZURE_PLAN_CLIENT_ID`
+variable and the `TFPLAN_PASSPHRASE` secret, removes the old `main` and `pull-request` sign-ins from the deploy
+identity, and swaps its Cosmos roles for the narrower ones.
 
 ## Every change after that
 
