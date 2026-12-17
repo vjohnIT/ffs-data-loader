@@ -8,8 +8,21 @@ from datetime import date
 _DATE_IN_NAME = re.compile(r"(\d{1,2})_(\d{1,2})_(\d{4}|\d{2})\.csv$", re.IGNORECASE)
 
 
+# An uploaded file name: one path segment, plain characters, ending in .csv. No folders, "..", backslashes or
+# control characters, so the name is safe to log, to use in blob paths (processed/<name>) and in meta records.
+_SAFE_BLOB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._() -]{0,199}\.csv$", re.IGNORECASE)
+
+
 class BadFileName(ValueError):
     pass
+
+
+def check_blob_name(name: str) -> str:
+    """Return name if it is a safe upload name for incoming/, else raise BadFileName."""
+    if not isinstance(name, str) or not _SAFE_BLOB_NAME.match(name) or ".." in name:
+        raise BadFileName(f"Unsafe or unexpected file name {name!r:.120}. "
+                          "Upload a single .csv (letters, digits, . _ - ( ) and spaces) to the root of incoming/.")
+    return name
 
 
 def version_from_name(file_name: str) -> str:

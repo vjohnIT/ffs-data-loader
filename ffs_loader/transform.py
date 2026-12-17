@@ -44,6 +44,10 @@ DATE_FORMATS = ("%m/%d/%Y", "%Y-%m-%d", "%Y%m%d", "%m/%d/%Y %I:%M:%S %p")
 
 _SPACES = re.compile(r"\s+")
 _NON_DIGITS = re.compile(r"\D")
+# A website the app may show as a link: http(s) or a bare host name, no spaces, quotes or angle brackets.
+_WEBSITE = re.compile(r"^(?:https?://)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?"
+                      r"(?:[/?#][^\s\"'<>\\`]*)?$", re.IGNORECASE)
+MAX_WEBSITE_CHARS = 500
 
 
 def categorize(provider_type: str, specialty_codes: Iterable[str], taxonomy: str | None) -> list[str]:
@@ -154,7 +158,7 @@ def merge(rows: Iterable[Mapping[str, str | None]]) -> MergeResult:
             "chip": _yes_no(_v(r, "CHIP_Patients") for r in g),
             "accessibleFeatures": sorted({k[4:].lower() for r in g for k, v in r.items()
                                           if k and k.lower().startswith("acc_") and (v or "").strip().upper() == "Y"}),
-            "website": next((w for r in g if (w := _blank(_v(r, "Provider_Website")))), None),
+            "website": next((w for r in g if (w := _website(_v(r, "Provider_Website")))), None),
             "billingProvider": any("non-billing" not in _v(r, "Billing_Provider").lower() for r in g),
             "enrolledSince": min(dates).isoformat() if dates else None,
         }
@@ -210,6 +214,18 @@ def _norm(s: str) -> str:
 def _blank(s: str) -> str | None:
     s = s.strip()
     return s or None
+
+
+def _website(s: str) -> str | None:
+    """The provider website, or None if it isn't a plain http(s) address.
+
+    The value comes straight from the uploaded file and the app shows it as a link, so anything like
+    javascript:, data: or text with markup is dropped instead of being stored.
+    """
+    s = s.strip()
+    if not s or len(s) > MAX_WEBSITE_CHARS or not _WEBSITE.match(s):
+        return None
+    return s
 
 
 def _title(s: str) -> str:

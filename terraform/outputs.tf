@@ -23,6 +23,10 @@ output "loader_principal_id" {
   value = azurerm_user_assigned_identity.loader.principal_id
 }
 
+output "trigger_principal_id" {
+  value = azurerm_user_assigned_identity.trigger.principal_id
+}
+
 output "upload_command" {
   value = "az storage blob upload --auth-mode login --account-name ${azurerm_storage_account.data.name} -c incoming -f <medi-cal-ffs-provider-listing_MM_DD_YY.csv>"
 }

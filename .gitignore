@@ -14,3 +14,12 @@ local.settings.json
 # Data files never go to Git
 data/
 *.csv
+# Secrets and local files
+.env
+.env.*
+*.pem
+*.pfx
+# macOS / editors
+.DS_Store
+.idea/
+.vscode/

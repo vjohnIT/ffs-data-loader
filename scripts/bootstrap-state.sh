@@ -6,6 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 LOCATION="${LOCATION:-eastus2}"
 PREFIX="${PREFIX:-ffs}"
+[[ "$PREFIX" =~ ^[a-z][a-z0-9]{1,7}$ ]] || { echo "PREFIX must be 2-8 lowercase letters or digits." >&2; exit 1; }
+[[ "$LOCATION" =~ ^[a-z0-9]+$ ]] || { echo "LOCATION must be an Azure region name like eastus2." >&2; exit 1; }
 RG="rg-${PREFIX}-tfstate"
 CONTAINER="tfstate"
 
@@ -17,7 +19,8 @@ ACCOUNT="$(az storage account list -g "$RG" --query '[0].name' -o tsv)"
 if [ -z "$ACCOUNT" ]; then
   ACCOUNT="st${PREFIX}tf$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8 || true)"
   az storage account create -n "$ACCOUNT" -g "$RG" -l "$LOCATION" --sku Standard_LRS --kind StorageV2 \
-    --min-tls-version TLS1_2 --allow-blob-public-access false --allow-shared-key-access false -o none
+    --min-tls-version TLS1_2 --allow-blob-public-access false --allow-shared-key-access false \
+    --https-only true --allow-cross-tenant-replication false -o none
   az storage account blob-service-properties update -n "$ACCOUNT" -g "$RG" \
     --enable-versioning true --enable-delete-retention true --delete-retention-days 30 -o none
 fi

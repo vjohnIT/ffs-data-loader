@@ -1,10 +1,7 @@
-function/
-tests/
-terraform/
-scripts/
-.github/
-data/
-.venv/
-**/__pycache__
-requirements-dev.txt
-README.md
+# Allow-list: the image needs only the loader code and its requirements. Everything else (data files, .git,
+# terraform state, local settings, editor files) never reaches the build context.
+*
+!requirements.txt
+!ffs_loader/
+ffs_loader/**/__pycache__
+ffs_loader/**/.DS_Store

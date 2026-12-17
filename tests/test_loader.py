@@ -235,17 +235,20 @@ def test_job_settings_from_environment(monkeypatch):
     assert (s.account_name, s.resource_group, s.subscription_id) == ("s", "rg-s", "sub")
 
 
+ACCOUNT = "/subscriptions/s/resourceGroups/rg-ffs-loader/providers/Microsoft.Storage/storageAccounts/stffsdataabcde"
+
+
 def test_trigger_function_filters_events_and_keeps_job_settings():
     import sys, types
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "function"))
     from function_app import blob_from_event, execution_template
 
-    ok = {"eventType": "Microsoft.Storage.BlobCreated",
+    ok = {"eventType": "Microsoft.Storage.BlobCreated", "topic": ACCOUNT,
           "subject": "/blobServices/default/containers/incoming/blobs/f_12_01_26.csv"}
-    assert blob_from_event(ok) == "f_12_01_26.csv"
-    assert blob_from_event({**ok, "subject": ok["subject"].replace("incoming", "processed")}) is None
-    assert blob_from_event({**ok, "subject": ok["subject"].replace(".csv", ".json")}) is None
-    assert blob_from_event({**ok, "eventType": "Microsoft.Storage.BlobDeleted"}) is None
+    assert blob_from_event(ok, ACCOUNT) == "f_12_01_26.csv"
+    assert blob_from_event({**ok, "subject": ok["subject"].replace("incoming", "processed")}, ACCOUNT) is None
+    assert blob_from_event({**ok, "subject": ok["subject"].replace(".csv", ".json")}, ACCOUNT) is None
+    assert blob_from_event({**ok, "eventType": "Microsoft.Storage.BlobDeleted"}, ACCOUNT) is None
 
     E = lambda name, value=None, secret_ref=None: types.SimpleNamespace(name=name, value=value, secret_ref=secret_ref)
     c = types.SimpleNamespace(name="loader", image="acr.azurecr.io/ffs-loader:abc",
@@ -257,3 +260,135 @@ def test_trigger_function_filters_events_and_keeps_job_settings():
     assert {"name": "TARGET_ENVS", "value": "staging,prod"} in ct["env"]
     assert {"name": "K", "secretRef": "k"} in ct["env"]
     assert [e for e in ct["env"] if e["name"] == "BLOB_NAME"] == [{"name": "BLOB_NAME", "value": "f_12_01_26.csv"}]
+
+
+# ---------------------------------------------------------------- input safety
+
+
+@pytest.mark.parametrize("name", [
+    "medi-cal-ffs-provider-listing_11_02_26.csv", "F_1_2_2026.CSV", "provider listing (2)_11_02_26.csv",
+])
+def test_safe_blob_names_are_accepted(name):
+    from ffs_loader.versioning import check_blob_name
+    assert check_blob_name(name) == name
+
+
+@pytest.mark.parametrize("name", [
+    "", "../f_11_02_26.csv", "a/f_11_02_26.csv", "..\\f_11_02_26.csv", "f..x_11_02_26.csv", ".hidden_11_02_26.csv",
+    "f_11_02_26.csv\nINFO forged log line", "f_11_02_26.csv.exe", "f_11_02_26.json", "x" * 300 + "_11_02_26.csv",
+    "f\x00_11_02_26.csv", "f;rm -rf_11_02_26.csv",
+])
+def test_unsafe_blob_names_are_refused(name):
+    from ffs_loader.versioning import check_blob_name
+    with pytest.raises(BadFileName):
+        check_blob_name(name)
+
+
+def test_load_file_refuses_unsafe_name(tmp_path):
+    path = write_csv(tmp_path, "f_11_02_26.csv", many_rows(1200))
+    with pytest.raises(BadFileName):
+        asyncio.run(load_file(path, "../f_11_02_26.csv", [FakeTarget("staging")]))
+
+
+def test_job_refuses_unsafe_blob_name(monkeypatch):
+    from ffs_loader import job
+    monkeypatch.setenv("BLOB_NAME", "../../etc/f_11_02_26.csv")
+    monkeypatch.setattr(job, "run", lambda name: pytest.fail("must not start a load"))
+    with pytest.raises(SystemExit) as e:
+        job.main()
+    assert e.value.code == 2
+
+
+def test_websites_that_are_not_plain_links_are_dropped():
+    from ffs_loader.transform import _website
+    assert _website(" www.example.org ") == "www.example.org"
+    assert _website("https://example.org/find?x=1") == "https://example.org/find?x=1"
+    for bad in ("javascript:alert(1)", "data:text/html,<b>x</b>", 'http://a.org/"><script>x</script>',
+                "vbscript:msgbox", "//evil.example", "ftp://a.org", "see office", "https://a.org/" + "x" * 600):
+        assert _website(bad) is None, bad
+
+    [doc] = merge([{**row(), "Provider_Website": "javascript:alert(document.cookie)"}]).providers
+    assert "website" not in doc
+
+
+def test_too_many_rows_is_refused(tmp_path, monkeypatch):
+    from ffs_loader import pipeline
+    monkeypatch.setattr(pipeline, "MAX_ROWS", 1500)
+    path = write_csv(tmp_path, "f_11_02_26.csv", many_rows(1600))
+    with pytest.raises(ValidationFailed, match="more than 1,500 rows"):
+        asyncio.run(load_file(path, "f_11_02_26.csv", [FakeTarget("staging")]))
+
+
+def test_huge_field_and_bad_encoding_are_rejected_not_crashed(tmp_path):
+    path = write_csv(tmp_path, "f_11_02_26.csv", many_rows(1200))
+    with open(path, "a", encoding="utf-8", newline="") as f:
+        f.write('1234567890,"' + "A" * 200_000 + '"\r\n')
+    with pytest.raises(ValidationFailed, match="not a readable UTF-8 CSV"):
+        asyncio.run(load_file(path, "f_11_02_26.csv", [FakeTarget("staging")]))
+
+    bad = os.path.join(tmp_path, "g_11_02_26.csv")
+    with open(bad, "wb") as f:
+        f.write(",".join(HEADER).encode() + b"\r\n\xff\xfe\xfa not utf-8\r\n")
+    with pytest.raises(ValidationFailed, match="not a readable UTF-8 CSV"):
+        asyncio.run(load_file(bad, "g_11_02_26.csv", [FakeTarget("staging")]))
+
+
+def test_failure_message_in_report_is_bounded(tmp_path):
+    class Noisy(FakeTarget):
+        async def write(self, container, docs):
+            raise RuntimeError("x" * 5000)
+
+    path = write_csv(tmp_path, "f_11_02_26.csv", many_rows(1200))
+    result = asyncio.run(load_file(path, "f_11_02_26.csv", [Noisy("staging")]))
+    msg = result.results[0].message
+    assert msg.startswith("RuntimeError: ") and len(msg) <= 510
+
+
+def test_cli_emulator_mode_only_for_localhost(monkeypatch):
+    from ffs_loader import cli
+    monkeypatch.setattr("sys.argv", ["cli", "f_11_02_26.csv", "--endpoint", "https://acct.documents.azure.com:443/",
+                                     "--key", "k", "--emulator"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert e.value.code == 2
+
+
+def _trigger():
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "function"))
+    import function_app
+    return function_app
+
+
+def test_trigger_only_trusts_events_from_our_storage_account():
+    f = _trigger()
+    ok = {"eventType": "Microsoft.Storage.BlobCreated", "topic": ACCOUNT,
+          "subject": "/blobServices/default/containers/incoming/blobs/f_12_01_26.csv"}
+    assert f.blob_from_event({**ok, "topic": ACCOUNT.upper()}, ACCOUNT) == "f_12_01_26.csv"
+    assert f.blob_from_event({**ok, "topic": ACCOUNT.replace("abcde", "evil1")}, ACCOUNT) is None
+    assert f.blob_from_event({k: v for k, v in ok.items() if k != "topic"}, ACCOUNT) is None
+    assert f.blob_from_event(ok, None) is None   # not configured: fail closed
+
+
+@pytest.mark.parametrize("blob", [
+    "../f_12_01_26.csv", "a/f_12_01_26.csv", "a/../../f_12_01_26.csv", "f_12_01_26.csv\nforged", "x" * 300 + ".csv",
+    "-f_12_01_26.csv",
+])
+def test_trigger_refuses_unsafe_blob_names(blob):
+    f = _trigger()
+    ev = {"eventType": "Microsoft.Storage.BlobCreated", "topic": ACCOUNT,
+          "subject": f"/blobServices/default/containers/incoming/blobs/{blob}"}
+    assert f.blob_from_event(ev, ACCOUNT) is None
+
+
+def test_trigger_parses_only_single_event_messages():
+    import json
+    f = _trigger()
+    ev = {"eventType": "Microsoft.Storage.BlobCreated"}
+    assert f.parse_message(json.dumps(ev).encode()) == ev
+    assert f.parse_message(json.dumps([ev]).encode()) == ev
+    assert f.parse_message(json.dumps([ev, ev]).encode()) is None
+    assert f.parse_message(b"not json") is None
+    assert f.parse_message(b"\xff\xfe") is None
+    assert f.parse_message(b'"a string"') is None
+    assert f.parse_message(b" " * (f.MAX_MESSAGE_BYTES + 1)) is None
