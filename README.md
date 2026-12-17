@@ -139,7 +139,7 @@ Insights `appi-ffs-loader-…`. The app's Admin tab shows the live version, load
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest
-python -m ffs_loader.cli data/<file>.csv --env local --endpoint https://localhost:8081/ --key <emulator key> --emulator
+COSMOS_KEY=<emulator key> python -m ffs_loader.cli data/<file>.csv --env local --endpoint https://localhost:8081/ --emulator
 ```
 
 ## Not yet verified

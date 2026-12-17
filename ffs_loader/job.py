@@ -13,6 +13,7 @@ Settings (set on the Job by terraform/job.tf):
   TARGET_ENVS = staging,prod        loaded in this order; prod is skipped if staging fails
   <ENV>_COSMOS_ENDPOINT, <ENV>_COSMOS_ACCOUNT, <ENV>_RESOURCE_GROUP
   MAX_CHANGE = 0.30
+  MAX_FILE_MB = 1024                largest upload accepted; a bigger file is not read (report in failed/)
 
 Exit code 0 = loaded or nothing to do; 1 = failed (see failed/<file>.report.json).
 """
@@ -28,9 +29,14 @@ import tempfile
 from .cosmos_target import CosmosTarget, TargetSettings
 from .pipeline import load_file
 from .validate import ValidationFailed
-from .versioning import BadFileName
+from .versioning import BadFileName, check_blob_name
 
 log = logging.getLogger("ffs_loader")
+DEFAULT_MAX_FILE_MB = 1024
+
+
+def max_file_bytes() -> int:
+    return int(float(os.environ.get("MAX_FILE_MB", DEFAULT_MAX_FILE_MB)) * 1024 * 1024)
 
 
 def envs() -> list[str]:
@@ -60,12 +66,19 @@ async def run(blob_name: str) -> int:
     targets: list[CosmosTarget] = []
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, os.path.basename(blob_name))
+            path = os.path.join(tmp, "input.csv")   # never build a local path from the uploaded name
             try:
                 stream = await blobs.get_blob_client("incoming", blob_name).download_blob()
             except ResourceNotFoundError:
                 log.info("incoming/%s is gone (already handled by another run); nothing to do", blob_name)
                 return 0
+            limit = max_file_bytes()
+            if stream.size > limit:
+                msg = f"The file is {stream.size:,} bytes; the limit is {limit:,} (MAX_FILE_MB)."
+                log.error("Rejected %s: %s", blob_name, msg)
+                # Not downloaded: the file stays in incoming/ for someone to remove; the report says why
+                await write_report(blobs, "failed", blob_name, {"fileName": blob_name, "ok": False, "error": msg})
+                return 1
             with open(path, "wb") as f:
                 await stream.readinto(f)
             log.info("Downloaded incoming/%s", blob_name)
@@ -117,6 +130,11 @@ def main() -> None:
     blob_name = os.environ.get("BLOB_NAME", "").strip()
     if not blob_name:
         log.error("BLOB_NAME is not set; the trigger Function sets it when it starts this job.")
+        sys.exit(2)
+    try:
+        check_blob_name(blob_name)   # the Function checks too; this job may also be started by hand
+    except BadFileName as e:
+        log.error("%s", e)
         sys.exit(2)
     sys.exit(asyncio.run(run(blob_name)))
 

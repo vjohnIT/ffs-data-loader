@@ -1,8 +1,8 @@
 """Load a file by hand (for example into the local Cosmos emulator), using the same code as the Azure Function.
 
-    # Local emulator (key auth)
-    python -m ffs_loader.cli data/medi-cal-ffs-provider-listing_11_02_26.csv \\
-        --env local --endpoint https://localhost:8081/ --key <emulator key> --emulator
+    # Local emulator (key auth; the key comes from COSMOS_KEY so it isn't visible in the process list)
+    COSMOS_KEY=<emulator key> python -m ffs_loader.cli data/medi-cal-ffs-provider-listing_11_02_26.csv \\
+        --env local --endpoint https://localhost:8081/ --emulator
 
     # An Azure environment (az login; needs the account, resource group and subscription to create containers)
     python -m ffs_loader.cli data/medi-cal-ffs-provider-listing_11_02_26.csv --env staging \\
@@ -19,9 +19,12 @@ import json
 import logging
 import os
 import sys
+from urllib.parse import urlparse
 
 from .cosmos_target import CosmosTarget, TargetSettings
 from .pipeline import load_file
+
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 async def _main(a: argparse.Namespace) -> int:
@@ -51,7 +54,8 @@ def main() -> None:
     p.add_argument("csv")
     p.add_argument("--env", default="local")
     p.add_argument("--endpoint", required=True)
-    p.add_argument("--key", default=os.environ.get("COSMOS_KEY", ""), help="emulator key; omit to use az login")
+    p.add_argument("--key", default=os.environ.get("COSMOS_KEY", ""),
+                   help="emulator key (better: set COSMOS_KEY); omit to use az login")
     p.add_argument("--account", default="")
     p.add_argument("--resource-group", default="")
     p.add_argument("--subscription", default="")
@@ -60,6 +64,8 @@ def main() -> None:
     a = p.parse_args()
     if not a.key and not (a.account and a.resource_group and a.subscription):
         p.error("without --key, also pass --account, --resource-group and --subscription")
+    if a.emulator and urlparse(a.endpoint).hostname not in LOCAL_HOSTS:
+        p.error("--emulator turns off certificate checks, so it is only allowed for a localhost endpoint")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     sys.exit(asyncio.run(_main(a)))
 

@@ -15,14 +15,19 @@ import csv
 import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Sequence
+from typing import Iterable, Iterator, Sequence
 
 from .cosmos_target import Target
 from .transform import merge
 from .validate import ValidationFailed, check_change, check_columns, check_rows, DEFAULT_MAX_CHANGE
-from .versioning import display, is_newer, version_from_name
+from .versioning import check_blob_name, display, is_newer, version_from_name
 
 log = logging.getLogger("ffs_loader")
+
+# Limits that keep a malformed or hostile upload from exhausting the job's memory. The DHCS file is well under these.
+MAX_ROWS = 2_000_000
+MAX_FIELD_CHARS = 64 * 1024     # csv's default is 128 KiB per field; no real DHCS value comes close
+MAX_ERROR_CHARS = 500           # error text kept in reports and meta
 
 
 @dataclass
@@ -59,12 +64,17 @@ class FileResult:
 
 async def load_file(path: str, file_name: str, targets: Sequence[Target],
                     max_change: float = DEFAULT_MAX_CHANGE) -> FileResult:
+    check_blob_name(file_name)                   # raises BadFileName
     version = version_from_name(file_name)       # raises BadFileName
     log.info("Reading %s (version %s)", file_name, display(version))
-    with open(path, encoding="utf-8-sig", newline="") as f:   # the DHCS file has a byte-order mark
-        reader = csv.DictReader(f)
-        check_columns(reader.fieldnames)
-        merged = merge(reader)
+    csv.field_size_limit(MAX_FIELD_CHARS)
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:   # the DHCS file has a byte-order mark
+            reader = csv.DictReader(f)
+            check_columns(reader.fieldnames)
+            merged = merge(_limited(reader, MAX_ROWS))
+    except (csv.Error, UnicodeDecodeError) as e:   # unreadable file: reject it, don't crash and retry
+        raise ValidationFailed(f"The file is not a readable UTF-8 CSV: {_short(e)}") from e
     check_rows(merged.stats)
     s = merged.stats
     log.info("%s rows -> %s providers, %s places (%s skipped)",
@@ -76,7 +86,8 @@ async def load_file(path: str, file_name: str, targets: Sequence[Target],
             results.append(await _load_env(target, version, file_name, merged.providers, merged.places, max_change))
         except Exception as e:   # stop here: later environments (prod) are not touched
             log.exception("[%s] load failed", target.env)
-            results.append(EnvResult(target.env, "failed", version, str(e), retryable=not isinstance(e, ValidationFailed)))
+            results.append(EnvResult(target.env, "failed", version, _short(e),
+                                     retryable=not isinstance(e, ValidationFailed)))
             for later in targets[len(results):]:
                 results.append(EnvResult(later.env, "skipped", version,
                                          f"Not loaded because {target.env} failed."))
@@ -139,6 +150,19 @@ async def _load_env(t: Target, version: str, file_name: str, providers: list[dic
         msg += f" Removed old containers: {', '.join(removed)}."
     log.info("[%s] %s", t.env, msg)
     return EnvResult(t.env, "loaded", version, msg, n_providers, n_places)
+
+
+def _limited(rows: Iterable[dict], max_rows: int) -> Iterator[dict]:
+    for i, r in enumerate(rows, 1):
+        if i > max_rows:
+            raise ValidationFailed(f"The file has more than {max_rows:,} rows.")
+        yield r
+
+
+def _short(e: BaseException) -> str:
+    """Error text for reports: the type and the first part of the message (SDK errors can be long)."""
+    text = str(e) if isinstance(e, ValidationFailed) else f"{type(e).__name__}: {e}"
+    return text if len(text) <= MAX_ERROR_CHARS else text[:MAX_ERROR_CHARS] + "..."
 
 
 def _now() -> str:
