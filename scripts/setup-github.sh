@@ -41,6 +41,19 @@ SUB_ID="$(az account show --query id -o tsv)"
 TENANT_ID="$(az account show --query tenantId -o tsv)"
 
 echo "==> GitHub sign-in to Azure (OpenID Connect)"
+# GitHub starts each sign-in's subject with either repo:<owner>/<repo> or, when the repository uses immutable
+# subjects, repo:<owner>@<owner id>/<repo>@<repo id>. Ask GitHub which, so the subjects Azure expects match.
+OIDC_SUB="$(gh api "repos/$GITHUB_REPO/actions/oidc/customization/sub")"
+oidc() { python3 -c "import json,sys; print(json.load(sys.stdin).get('$1', ''))" <<<"$OIDC_SUB"; }
+[ "$(oidc use_default)" = "True" ] || {
+  echo "This repository uses a custom OpenID Connect subject template; this script expects GitHub's default." >&2
+  exit 1; }
+SUBJECT_PREFIX="$(oidc sub_claim_prefix)"
+[ -n "$SUBJECT_PREFIX" ] || SUBJECT_PREFIX="repo:${GITHUB_REPO}"
+[[ "$SUBJECT_PREFIX" =~ ^repo:[A-Za-z0-9-]+(@[0-9]+)?/[A-Za-z0-9._-]+(@[0-9]+)?$ ]] || {
+  echo "Unexpected OpenID Connect subject prefix from GitHub: $SUBJECT_PREFIX" >&2; exit 1; }
+echo "Sign-in subjects start with: $SUBJECT_PREFIX"
+
 app() {   # app <display name>  ->  prints its client id, creating the app and its service principal if needed
   local id
   id="$(az ad app list --display-name "$1" --query '[0].appId' -o tsv)"
@@ -48,10 +61,18 @@ app() {   # app <display name>  ->  prints its client id, creating the app and i
   az ad sp show --id "$id" >/dev/null 2>&1 || az ad sp create --id "$id" -o none
   echo "$id"
 }
-federate() {   # federate <client id> <credential name> <subject>
-  if [ "$(az ad app federated-credential list --id "$1" --query "length([?name=='$2'])" -o tsv)" = "0" ]; then
-    az ad app federated-credential create --id "$1" -o none --parameters \
-      "{\"name\":\"$2\",\"issuer\":\"https://token.actions.githubusercontent.com\",\"subject\":\"$3\",\"audiences\":[\"api://AzureADTokenExchange\"]}"
+federate() {   # federate <client id> <credential name> <subject>: create it, or fix its subject if it changed
+  local params current cid
+  params="{\"name\":\"$2\",\"issuer\":\"https://token.actions.githubusercontent.com\",\"subject\":\"$3\",\"audiences\":[\"api://AzureADTokenExchange\"]}"
+  cid="$(az ad app federated-credential list --id "$1" --query "[?name=='$2'].id | [0]" -o tsv)"
+  if [ -z "$cid" ]; then
+    az ad app federated-credential create --id "$1" -o none --parameters "$params"
+  else
+    current="$(az ad app federated-credential show --id "$1" --federated-credential-id "$cid" --query subject -o tsv)"
+    if [ "$current" != "$3" ]; then
+      echo "Updating sign-in '$2': $current -> $3"
+      az ad app federated-credential update --id "$1" --federated-credential-id "$cid" -o none --parameters "$params"
+    fi
   fi
 }
 unfederate() {   # unfederate <client id> <credential name>   (removes a sign-in an older setup created)
@@ -63,15 +84,15 @@ unfederate() {   # unfederate <client id> <credential name>   (removes a sign-in
 # Changes Azure: only the 'production' environment, which waits for your approval, may sign in as it.
 CLIENT_ID="$(app "github-${PREFIX}-data-loader")"
 SP_ID="$(az ad sp show --id "$CLIENT_ID" --query id -o tsv)"
-federate "$CLIENT_ID" production "repo:${GITHUB_REPO}:environment:production"
+federate "$CLIENT_ID" production "${SUBJECT_PREFIX}:environment:production"
 unfederate "$CLIENT_ID" main           # older setups let any run on main, and any pull request,
 unfederate "$CLIENT_ID" pull-request   # sign in as this app without an approval
 
 # Read-only: pull requests and the plan on main.
 PLAN_CLIENT_ID="$(app "github-${PREFIX}-data-loader-plan")"
 PLAN_SP_ID="$(az ad sp show --id "$PLAN_CLIENT_ID" --query id -o tsv)"
-federate "$PLAN_CLIENT_ID" main "repo:${GITHUB_REPO}:ref:refs/heads/main"
-federate "$PLAN_CLIENT_ID" pull-request "repo:${GITHUB_REPO}:pull_request"
+federate "$PLAN_CLIENT_ID" main "${SUBJECT_PREFIX}:ref:refs/heads/main"
+federate "$PLAN_CLIENT_ID" pull-request "${SUBJECT_PREFIX}:pull_request"
 
 grant() {   # grant <principal id> <role> <scope> [<condition>]
   if [ "$(az role assignment list --assignee "$1" --role "$2" --scope "$3" --query 'length(@)' -o tsv)" = "0" ]; then
