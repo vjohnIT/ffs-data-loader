@@ -127,13 +127,22 @@ identity, and swaps its Cosmos roles for the narrower ones.
 ## Every change after that
 
 ```
-branch ─► pull request ─► Test (pytest, terraform fmt + validate) ─► Terraform plan (in the run summary)
+branch ─► pull request ─► Test (pytest, terraform fmt + validate) ─► Terraform plan (change counts in the run summary)
        ─► merge (only when both are green) ─► plan again ─► your approval ─► terraform apply
        ─► build image ffs-loader:<commit> ─► update the Job ─► deploy the Function
 ```
 
 `main` is protected: no direct pushes, a PR is required, and checks must pass. The approval you give is for exactly
-the plan shown in that run.
+the plan made in that run.
+
+The repository is public, so its Actions logs and run summaries are too. The run summary therefore shows only how
+many resources the plan adds, changes, replaces and destroys, and `terraform apply` prints only its result line (or
+its errors). It warns when anything would be replaced or destroyed; to see which resources, run the plan yourself
+before approving:
+
+```bash
+cd terraform && terraform init -backend-config=backend.hcl && terraform plan
+```
 
 ## Watching and troubleshooting
 

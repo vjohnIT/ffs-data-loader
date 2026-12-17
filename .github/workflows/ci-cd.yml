@@ -1,4 +1,4 @@
-# Pull request:  tests + terraform fmt/validate + terraform plan (shown in the run summary). Merge needs both green.
+# Pull request:  tests + terraform fmt/validate + terraform plan (only change counts in the public run summary). Merge needs both green.
 # Merge to main: tests + plan -> waits for your approval (environment: production) ->
 #                terraform apply -> build loader image -> update the Container Apps Job -> deploy the trigger Function.
 # Azure sign-in uses OpenID Connect; no secrets are stored in GitHub. Variables come from scripts/setup-github.sh.
@@ -106,15 +106,31 @@ jobs:
         working-directory: terraform
         run: |
           # Read-only identity: no state lock (apply refuses a saved plan if the state changed since).
-          # The full plan stays out of the log; the summary lists only what changes.
+          # The repository is public, so its logs and run summaries are too: publish only how many resources
+          # change, never their names, IDs or values. For the details, run `terraform plan` locally.
           terraform plan -input=false -lock=false -out=tfplan > /dev/null
+          terraform show -json tfplan | jq -r '
+            [.resource_changes[]?.change.actions] as $a
+            | ($a | map(select(. == ["delete","create"] or . == ["create","delete"])) | length) as $replace
+            | "add=\($a | map(select(. == ["create"])) | length)",
+              "change=\($a | map(select(. == ["update"])) | length)",
+              "replace=\($replace)",
+              "destroy=\($a | map(select(. == ["delete"])) | length)"' > counts.txt
+          source counts.txt
           {
             echo "### Terraform plan"
-            echo '```'
-            terraform show -no-color tfplan | grep -E '^  # |^Plan:|^No changes' || true
-            echo '```'
-            echo "Values are left out of the log on purpose."
+            echo "| Add | Change | Replace | Destroy |"
+            echo "|---|---|---|---|"
+            echo "| $add | $change | $replace | $destroy |"
+            if [ "$replace" -gt 0 ] || [ "$destroy" -gt 0 ]; then
+              echo
+              echo "> [!WARNING]"
+              echo "> This plan replaces or destroys resources. Run \`terraform plan\` locally and check them before you approve."
+            fi
+            echo
+            echo "Resource names and values are left out because this repository's logs are public."
           } >> "$GITHUB_STEP_SUMMARY"
+          rm -f counts.txt
 
       - name: Encrypt the plan for the approved apply
         if: github.event_name != 'pull_request'
@@ -178,7 +194,13 @@ jobs:
             -backend-config="container_name=tfstate" \
             -backend-config="key=ffs-data-loader.tfstate" \
             -backend-config="use_azuread_auth=true"
-          terraform apply -input=false -lock-timeout=5m tfplan
+          # The log is public: keep resource names, IDs and outputs out of it; on failure show only the errors.
+          if terraform apply -input=false -no-color -lock-timeout=5m tfplan > apply.log 2>&1; then
+            grep -E '^Apply complete!' apply.log || true
+          else
+            sed -n '/^Error: /,$p' apply.log | grep -v '^Outputs:'
+            exit 1
+          fi
 
       - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
         with:
