@@ -33,7 +33,7 @@ scripts/             bootstrap-state.sh, setup-github.sh
 | `eventgrid.tf` | Storage system topic; subscription: `BlobCreated`, `incoming/…*.csv` → queue (managed identity delivery) |
 | `function.tf` | Flex Consumption plan + Python 3.11 trigger Function |
 | `job.tf` | Container Registry, Container Apps environment, Container Apps Job `caj-ffs-loader` (manual trigger, 1 CPU / 2 GiB, 2 h timeout, 1 retry), a custom role that lets the Function start runs of the Job but not change it |
-| `cosmos.tf` | For each target Cosmos account: data-plane *Built-in Data Contributor* on the `ffs` database + *Cosmos DB Operator* (create/delete versioned containers; no key access) |
+| `cosmos.tf` | For each target Cosmos account: data-plane *Built-in Data Contributor* on the account (the loader writes only to `ffs`) + *Cosmos DB Operator* (create/delete versioned containers; no key access) |
 | `monitoring.tf` | Log Analytics + Application Insights |
 
 No keys anywhere: the Function and the Job each use their own managed identity; GitHub signs in with OpenID
