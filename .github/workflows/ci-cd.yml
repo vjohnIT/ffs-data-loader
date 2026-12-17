@@ -4,6 +4,10 @@
 # Azure sign-in uses OpenID Connect; no secrets are stored in GitHub. Variables come from scripts/setup-github.sh.
 # Actions are pinned to commit SHAs (a moved tag can't change what runs); Dependabot proposes updates.
 # Repository variables reach shell steps through env:, never pasted into the script with ${{ }}.
+# Two Azure identities: pull requests and plans use a read-only one (AZURE_PLAN_CLIENT_ID); only the approved
+# 'production' job can sign in as the one that changes Azure (AZURE_CLIENT_ID).
+# The plan is never printed with its values, and the saved plan (every value unmasked) is encrypted with the
+# TFPLAN_PASSPHRASE secret before it is uploaded as an artifact.
 name: data-loader
 
 on:
@@ -22,7 +26,6 @@ concurrency:
 
 env:
   TF_VERSION: 1.9.8
-  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
   ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
   ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
   ARM_USE_OIDC: "true"
@@ -77,6 +80,8 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }} # read-only: can plan, cannot change anything
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -100,21 +105,35 @@ jobs:
       - name: Terraform plan
         working-directory: terraform
         run: |
-          terraform plan -input=false -lock-timeout=5m -out=tfplan
+          # Read-only identity: no state lock (apply refuses a saved plan if the state changed since).
+          # The full plan stays out of the log; the summary lists only what changes.
+          terraform plan -input=false -lock=false -out=tfplan > /dev/null
           {
             echo "### Terraform plan"
             echo '```'
-            terraform show -no-color tfplan | tail -n 80
+            terraform show -no-color tfplan | grep -E '^  # |^Plan:|^No changes' || true
             echo '```'
+            echo "Values are left out of the log on purpose."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Keep the plan for the approved apply
+      - name: Encrypt the plan for the approved apply
+        if: github.event_name != 'pull_request'
+        working-directory: terraform
+        env:
+          TFPLAN_PASSPHRASE: ${{ secrets.TFPLAN_PASSPHRASE }}
+        run: |
+          [ -n "$TFPLAN_PASSPHRASE" ] || { echo "TFPLAN_PASSPHRASE secret is missing; run scripts/setup-github.sh" >&2; exit 1; }
+          gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 -o tfplan.gpg tfplan <<<"$TFPLAN_PASSPHRASE"
+          rm -f tfplan
+
+      - name: Keep the encrypted plan for the approved apply
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tfplan
-          path: terraform/tfplan
-          retention-days: 1 # a plan file holds resource attributes in clear text; keep it only until the apply
+          path: terraform/tfplan.gpg
+          retention-days: 1
 
   deploy:
     name: Deploy
@@ -129,6 +148,8 @@ jobs:
       cancel-in-progress: false
     environment:
       name: production # GitHub pauses here until you approve
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }} # can change Azure; only this approved job can sign in as it
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -146,7 +167,11 @@ jobs:
 
       - name: Terraform apply (the plan you approved)
         working-directory: terraform
+        env:
+          TFPLAN_PASSPHRASE: ${{ secrets.TFPLAN_PASSPHRASE }}
         run: |
+          gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-fd 0 \
+            -o tfplan -d tfplan.gpg <<<"$TFPLAN_PASSPHRASE"
           terraform init -input=false \
             -backend-config="resource_group_name=${TFSTATE_RESOURCE_GROUP}" \
             -backend-config="storage_account_name=${TFSTATE_STORAGE_ACCOUNT}" \
